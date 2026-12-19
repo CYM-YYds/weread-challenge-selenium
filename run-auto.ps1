@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     WeRead Challenge - 自动执行脚本（用于任务计划程序）
 .DESCRIPTION
@@ -10,8 +10,60 @@
     用于Windows任务计划程序的自动执行
 #>
 
-# 设置脚本位置为当前目录
-Set-Location -Path $PSScriptRoot
+# 将 PowerShell 命令的非终止错误提升为异常，交由下方日志捕获。
+$ErrorActionPreference = "Stop"
+
+# Code Runner/PowerShell 5.1 默认控制台编码可能与 UTF-8 输出不一致。
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$OutputEncoding = [Console]::OutputEncoding
+
+# 在切换目录前初始化错误日志路径，确保启动阶段失败也尽量留有记录。
+$scriptRoot = $PSScriptRoot
+$dataDirectory = Join-Path $scriptRoot "data"
+$errorLogPath = Join-Path $dataDirectory "auto-run-error.log"
+$fallbackErrorLogPath = Join-Path $env:TEMP "weread-auto-run-error.log"
+
+function Write-ErrorLog {
+    param(
+        [string]$Message,
+        [System.Management.Automation.ErrorRecord]$ErrorRecord
+    )
+
+    $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss.fff"
+    $details = "[$timestamp][ERROR] $Message"
+    if ($ErrorRecord) {
+        $details += "`r`n  Exception: $($ErrorRecord.Exception.Message)"
+        if ($ErrorRecord.InvocationInfo -and $ErrorRecord.InvocationInfo.ScriptLineNumber) {
+            $details += "`r`n  Script: $($ErrorRecord.InvocationInfo.ScriptName):$($ErrorRecord.InvocationInfo.ScriptLineNumber)"
+        }
+        if ($ErrorRecord.ScriptStackTrace) {
+            $details += "`r`n  Stack: $($ErrorRecord.ScriptStackTrace)"
+        }
+    }
+
+    try {
+        if (-not (Test-Path -LiteralPath $dataDirectory)) {
+            New-Item -ItemType Directory -Path $dataDirectory -Force -ErrorAction Stop | Out-Null
+        }
+        Add-Content -LiteralPath $errorLogPath -Value $details -Encoding UTF8 -ErrorAction Stop
+    } catch {
+        try {
+            Add-Content -LiteralPath $fallbackErrorLogPath -Value $details -Encoding UTF8 -ErrorAction Stop
+        } catch {
+            Write-Host "Failed to write WeRead error log: $details" -ForegroundColor Red
+        }
+    }
+}
+
+try {
+    if (-not (Test-Path -LiteralPath $dataDirectory)) {
+        New-Item -ItemType Directory -Path $dataDirectory -Force -ErrorAction Stop | Out-Null
+    }
+    Set-Location -Path $scriptRoot -ErrorAction Stop
+} catch {
+    Write-ErrorLog -Message "自动任务启动初始化失败" -ErrorRecord $_
+    exit 1
+}
 
 # 创建日志函数
 function Write-Log {
@@ -19,13 +71,18 @@ function Write-Log {
     $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
     $logMessage = "[$timestamp][$Level] $Message"
     
+    # ERROR 级别同时记入独立错误日志，便于快速筛查失败原因。
+    if ($Level -eq "ERROR") {
+        Write-ErrorLog -Message $Message
+    }
+
     # 确保data目录存在
     if (-not (Test-Path "data")) {
-        New-Item -ItemType Directory -Path "data" | Out-Null
+        New-Item -ItemType Directory -Path "data" -ErrorAction Stop | Out-Null
     }
     
     # 写入日志文件
-    Add-Content -Path "data\auto-run.log" -Value $logMessage
+    Add-Content -Path "data\auto-run.log" -Value $logMessage -Encoding UTF8 -ErrorAction Stop
     
     # 同时输出到控制台（如果有的话）
     Write-Host $logMessage -ForegroundColor $(
@@ -43,14 +100,16 @@ try {
     
     # 检查今天是否已经执行过
     $today = Get-Date -Format "yyyy-MM-dd"
-    $lastRunFile = "data\last-run.txt"
+    $lastRunFile = "data\reading-success.json"
     
     if (Test-Path $lastRunFile) {
-        $lastRunDate = Get-Content $lastRunFile -ErrorAction SilentlyContinue
+        $lastRunDate = $null
+        try { $lastRunDate = (Get-Content $lastRunFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop).date } catch { Write-Log "成功记录不可用，将重新执行阅读" "WARN" }
         if ($lastRunDate -eq $today) {
             Write-Log "今天已经执行过了，跳过执行" "WARN"
             Write-Log "上次执行日期: $lastRunDate"
             Write-Log "========== 自动执行结束（已跳过） =========="
+            node scripts\report-reading-success.js data
             exit 0
         }
     }
@@ -126,8 +185,15 @@ try {
     
     # 设置环境变量
     Write-Log "设置环境变量..."
-    $env:WEREAD_DURATION = "10"
+    $env:WEREAD_DURATION = "5"
+    $env:WEREAD_DATA_DIR = Join-Path $PSScriptRoot "data"
     $env:ENABLE_EMAIL = "true"
+    # 云端监控负责13:00截止提醒，避免本地再发即时失败或成功邮件。
+    $monitorConfigPath = Join-Path $PSScriptRoot "data\monitor.json"
+    if (Test-Path -LiteralPath $monitorConfigPath) {
+        $monitorConfig = Get-Content -LiteralPath $monitorConfigPath -Raw | ConvertFrom-Json
+        if ($monitorConfig.enabled) { $env:ENABLE_EMAIL = "false" }
+    }
     $env:EMAIL_SMTP = "smtp.whut.edu.cn"
     $env:EMAIL_PORT = "587"
     $env:EMAIL_USER = "322422@whut.edu.cn"
@@ -142,7 +208,7 @@ try {
     
     # 执行主程序
     Write-Log "开始执行WeRead Challenge..."
-    Write-Log "配置: 阅读10分钟，邮件通知已启用"
+    Write-Log "配置: 阅读5分钟；本地邮件=$env:ENABLE_EMAIL，云端监控负责截止提醒"
     
     $startTime = Get-Date
     node src\weread-challenge.js
@@ -153,18 +219,24 @@ try {
         Write-Log "WeRead Challenge执行成功，耗时: $([math]::Round($duration, 2))分钟" "SUCCESS"
         
         # 记录今天已执行
-        $today | Out-File -FilePath $lastRunFile -Encoding UTF8
+        # 成功日期由阅读程序在实际完成后写入 reading-success.json
         Write-Log "已记录执行日期: $today"
         
     } else {
         Write-Log "WeRead Challenge执行失败，退出代码: $LASTEXITCODE" "ERROR"
+        exit 1
     }
     
     Write-Log "========== WeRead Challenge 自动执行结束 =========="
 
 } catch {
-    Write-Log "自动执行过程中发生错误: $($_.Exception.Message)" "ERROR"
-    Write-Log "错误位置: 第 $($_.InvocationInfo.ScriptLineNumber) 行" "ERROR"
-    Write-Log "========== 自动执行异常结束 =========="
+    Write-ErrorLog -Message "自动执行过程中发生未处理错误" -ErrorRecord $_
+    try {
+        Write-Log "自动执行过程中发生错误: $($_.Exception.Message)" "ERROR"
+        Write-Log "错误位置: 第 $($_.InvocationInfo.ScriptLineNumber) 行" "ERROR"
+        Write-Log "========== 自动执行异常结束 =========="
+    } catch {
+        Write-ErrorLog -Message "写入常规运行日志时再次失败" -ErrorRecord $_
+    }
     exit 1
 }

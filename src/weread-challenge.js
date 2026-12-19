@@ -45,7 +45,7 @@ let WEREAD_USER = "weread-default"; // User to use
 let WEREAD_USER_DATA_DIR = "";
 let WEREAD_REMOTE_BROWSER = "";
 let WEREAD_DURATION = 10; // Reading duration in minutes
-let WEREAD_SPEED = "normal"; // Reading speed, slow | normal | fast
+let WEREAD_SPEED = "slow"; // Reading speed, slow | normal | fast
 let WEREAD_SELECTION = 2; // Selection method
 let WEREAD_BROWSER = Browser.CHROME; // Browser to use, chrome | MicrosoftEdge | firefox
 let ENABLE_EMAIL = false; // Enable email notifications
@@ -184,7 +184,7 @@ function setRuntimeConfigFromEnv(env = process.env) {
   WEREAD_DURATION = env.WEREAD_DURATION === undefined
     ? 10
     : parseIntegerValue(env.WEREAD_DURATION, "weread-duration");
-  WEREAD_SPEED = env.WEREAD_SPEED || "normal";
+  WEREAD_SPEED = env.WEREAD_SPEED || "slow";
   WEREAD_SELECTION = env.WEREAD_SELECTION === undefined
     ? 2
     : parseIntegerValue(env.WEREAD_SELECTION, "weread-selection");
@@ -286,7 +286,7 @@ function initializeRuntime() {
   }
 
   ensureDataDir();
-  logStream = fs.createWriteStream(getOutputLogPath(), { flags: "w" });
+  logStream = fs.createWriteStream(getOutputLogPath(), { flags: "a" });
 
   if (!DEBUG) {
     ["info", "warn", "error"].forEach(redirectConsole);
@@ -835,19 +835,24 @@ async function loadCookies(driver, filePath) {
   }
 
   const cookies = JSON.parse(fs.readFileSync(filePath, "utf8"));
-  for (const cookie of cookies) {
-    await driver.manage().addCookie(cookie);
+  const currentUrl = new URL(await driver.getCurrentUrl());
+  const expectedHost = new URL(WEREAD_URL).hostname;
+  if (currentUrl.protocol !== 'https:' || currentUrl.hostname !== expectedHost || await driver.getTitle() !== '微信读书') {
+    throw new Error('微信读书首页未正常打开，无法恢复登录 Cookie。请检查网络或代理。');
   }
-  console.info("Cookies loaded successfully.");
-}
-
-async function pressDownArrow(driver) {
-  await driver.actions().sendKeys(Key.ARROW_DOWN).perform();
-  // keep the key pressed for random time between 50ms to 500ms
-  let randomTime = Math.floor(Math.random() * 450) + 50;
-  await new Promise((resolve) => setTimeout(resolve, randomTime));
-  // release the down arrow key
-  await driver.actions().sendKeys(Key.NULL).perform();
+  let loaded = 0;
+  for (const cookie of cookies) {
+    const domain = cookie.domain?.toLowerCase().replace(/^\./, '');
+    if (domain && domain !== expectedHost) continue;
+    try {
+      await driver.manage().addCookie(cookie);
+      loaded++;
+    } catch (error) {
+      if (error.name !== 'InvalidCookieDomainError' && error.name !== 'UnableToSetCookieError') throw error;
+      console.warn('浏览器拒绝恢复一条 Cookie，将继续检查登录状态。');
+    }
+  }
+  console.info(`Restored ${loaded} of ${cookies.length} saved cookies.`);
 }
 
 // Function to check if element is in viewport
@@ -1173,7 +1178,7 @@ async function sendMail(subject, text, filePaths = [], options = {}) {
   const secure = EMAIL_PORT === 465;
 
   // Create transporter object using SMTP transport
-  let transporter = nodemailer.createTransporter({
+  let transporter = nodemailer.createTransport({
     host: process.env.EMAIL_SMTP,
     port: EMAIL_PORT,
     secure: secure, // true for 465, false for other ports
@@ -1798,6 +1803,7 @@ function createChromiumBuilder(options, capabilities) {
 }
 
 async function runMain() {
+  let readingCompleted = false;
   console.info("Starting the script, datetime: ", new Date());
   let driver;
 
@@ -2148,17 +2154,19 @@ async function runMain() {
     let endTime = new Date(startTime.getTime() + WEREAD_DURATION * 60000);
     console.info("End time: ", endTime);
     let screenshotTime = startTime;
+    await driver.manage().setTimeouts({ implicit: 0 });
+    let readingMoved = false;
     // log last read time per minute
     while (new Date() < endTime) {
       let currentTime = new Date();
-      // wait for random time between 300ms to 1s
-      let randomTime = Math.floor(Math.random() * 700) + 300;
+      let randomTime = Math.floor(Math.random() * 2000) + 4000;
       if (WEREAD_SPEED === "fast") {
-        randomTime = Math.floor(Math.random() * 100) + 100;
+        randomTime = Math.floor(Math.random() * 500) + 1000;
       } else if (WEREAD_SPEED === "normal") {
-        randomTime = Math.floor(Math.random() * 400) + 200;
+        randomTime = Math.floor(Math.random() * 1000) + 2000;
       }
-      await new Promise((resolve) => setTimeout(resolve, randomTime));
+      await new Promise((resolve) => setTimeout(resolve, Math.min(randomTime, Math.max(0, endTime - Date.now()))));
+      if (Date.now() >= endTime.getTime()) break;
       if (currentTime.getMinutes() !== screenshotTime.getMinutes()) {
         // take screenshot every minute, and get round index
         let screenshotIndex = Math.round((currentTime - startTime) / 60000);
@@ -2264,6 +2272,7 @@ async function runMain() {
         if (isVisible) {
           await nextChapter[0].click();
           console.info("Clicked on next chapter button.");
+          readingMoved = true;
           continue;
         }
       }
@@ -2279,13 +2288,36 @@ async function runMain() {
         continue;
       }
 
-      // press down arrow key if position is greater than 99
-      await pressDownArrow(driver);
-      console.debug("Pressed down arrow key.");
+      const movement = await driver.executeScript(() => {
+        const root = document.scrollingElement;
+        let target = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
+        while (target && target !== root) {
+          if (/(auto|scroll)/.test(getComputedStyle(target).overflowY) &&
+              target.scrollHeight > target.clientHeight) break;
+          target = target.parentElement;
+        }
+        target ||= root;
+        const before = target.scrollTop;
+        target.scrollBy({ top: 40, behavior: 'instant' });
+        return { before, after: target.scrollTop };
+      });
+      if (movement.after > movement.before) {
+        if (!readingMoved) console.info('正文已滚动，位置：', movement.before, '→', movement.after);
+        readingMoved = true;
+      }
     }
+    if (!readingMoved) throw new Error('阅读期间未检测到正文滚动或翻页');
     console.info("Reading completed.");
 
     apiState.phase = "completed";
+    readingCompleted = true;
+    const monitor = require("./reading-monitor");
+    try {
+      monitor.recordSuccess(getDataDirPath(), WEREAD_DURATION);
+      console.info("Reading monitor:", await monitor.reportSuccess(getDataDirPath()));
+    } catch (error) {
+      console.warn("Reading finished, but success reporting failed:", error.message);
+    }
 
     // save cookies after reading
     await saveCookies(driver, getCookieFilePath());
@@ -2342,7 +2374,7 @@ async function runMain() {
       console.info("Browser closed.");
     }
     stopApiServer();
-    process.exit(0);
+    process.exit(readingCompleted ? 0 : 1);
   }
 }
 
