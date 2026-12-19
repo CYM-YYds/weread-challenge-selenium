@@ -889,6 +889,51 @@ async function isElementInViewport(driver, element) {
   );
 }
 
+async function getReaderSnapshot(driver) {
+  return await driver.executeScript(() => {
+    const progressText = Array.from(
+      document.querySelectorAll(
+        '[class*="readerFooter"], [class*="progress"], [class*="readerTopBar_title"]'
+      )
+    )
+      .map((el) => el?.innerText?.trim() || '')
+      .filter(Boolean)
+      .join('|')
+      .slice(0, 200);
+    const contentEl = document.querySelector(
+      '.readerChapterContent, .renderTargetContainer, .app_content'
+    );
+    const contentText = contentEl?.innerText || '';
+    const renderTransforms = Array.from(
+      document.querySelectorAll('[class*="renderTarget"]')
+    )
+      .map((el) => `${el?.style?.transform || ''}:${el?.scrollLeft ?? 0}`)
+      .join(',');
+    return [
+      window.location?.href || '',
+      progressText,
+      `${contentText.length}:${contentText.slice(0, 200)}`,
+      renderTransforms,
+    ].join('||');
+  });
+}
+
+async function turnPage(driver) {
+  const buttons = await driver.findElements(
+    By.xpath(
+      "//button[@title='下一页'] | //button[contains(@class,'renderTarget_pager_button_right')] | //button[@title='下一章']"
+    )
+  );
+  for (const button of buttons) {
+    if (await isElementInViewport(driver, button)) {
+      await button.click();
+      return 'button';
+    }
+  }
+  await driver.actions().sendKeys(Key.ARROW_RIGHT).perform();
+  return 'key';
+}
+
 // 简化的二维码定位函数
 async function findQRCodeElement(driver) {
   try {
@@ -2135,6 +2180,7 @@ async function runMain() {
     // 捕获当前阅读的书本信息
     try {
       apiState.bookUrl = await driver.getCurrentUrl();
+      console.info('Reading URL:', apiState.bookUrl);
       const titleEl = await driver.findElements(By.xpath("//span[contains(@class, 'readerTitle')] | //div[contains(@class, 'readerChapterTitle')] | //h1"));
       if (titleEl.length > 0) {
         apiState.bookTitle = await titleEl[0].getText();
@@ -2156,6 +2202,9 @@ async function runMain() {
     let screenshotTime = startTime;
     await driver.manage().setTimeouts({ implicit: 0 });
     let readingMoved = false;
+    let pageTurnMovedLogged = false;
+    let lastPageTurnAt = 0;
+    let lastNoProgressWarnAt = 0;
     // log last read time per minute
     while (new Date() < endTime) {
       let currentTime = new Date();
@@ -2304,9 +2353,36 @@ async function runMain() {
       if (movement.after > movement.before) {
         if (!readingMoved) console.info('正文已滚动，位置：', movement.before, '→', movement.after);
         readingMoved = true;
+      } else if (Date.now() - lastPageTurnAt >= 8000) {
+        lastPageTurnAt = Date.now();
+        const before = await getReaderSnapshot(driver);
+        const how = await turnPage(driver);
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        const after = await getReaderSnapshot(driver);
+        if (before !== after) {
+          readingMoved = true;
+          if (!pageTurnMovedLogged) {
+            console.info('双栏/翻页模式已翻页，方式：', how);
+            pageTurnMovedLogged = true;
+          }
+        } else if (Date.now() - lastNoProgressWarnAt >= 60000) {
+          lastNoProgressWarnAt = Date.now();
+          console.warn('滚动与翻页均未推进页面');
+        }
       }
     }
-    if (!readingMoved) throw new Error('阅读期间未检测到正文滚动或翻页');
+    if (!readingMoved) {
+      try {
+        fs.writeFileSync(getScreenshotPath('no-progress.png'), await driver.takeScreenshot(), 'base64');
+        console.warn('已保存无进度诊断截图:', getScreenshotPath('no-progress.png'));
+      } catch (screenshotError) {
+        console.warn('保存无进度诊断截图失败:', screenshotError.message);
+      }
+      try {
+        console.warn('无进度页面信息:', await driver.getCurrentUrl(), '|', await driver.getTitle());
+      } catch (_) {}
+      throw new Error('阅读期间未检测到正文滚动或翻页');
+    }
     console.info("Reading completed.");
 
     apiState.phase = "completed";

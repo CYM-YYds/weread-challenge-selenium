@@ -187,6 +187,9 @@ try {
     Write-Log "设置环境变量..."
     $env:WEREAD_DURATION = "5"
     $env:WEREAD_DATA_DIR = Join-Path $PSScriptRoot "data"
+    # 固定阅读指定书籍，避免书架里的公众号文章触发验证。
+    $env:WEREAD_SELECTION = "-1"
+    $env:DEFAULT_BOOK_URL = "https://weread.qq.com/web/reader/24e32400813abbf82g011d29"
     $env:ENABLE_EMAIL = "true"
     # 云端监控负责13:00截止提醒，避免本地再发即时失败或成功邮件。
     $monitorConfigPath = Join-Path $PSScriptRoot "data\monitor.json"
@@ -208,7 +211,7 @@ try {
     
     # 执行主程序
     Write-Log "开始执行WeRead Challenge..."
-    Write-Log "配置: 阅读5分钟；本地邮件=$env:ENABLE_EMAIL，云端监控负责截止提醒"
+    Write-Log "配置: 阅读5分钟；固定书籍=$env:DEFAULT_BOOK_URL；本地邮件=$env:ENABLE_EMAIL，云端监控负责截止提醒"
     
     $startTime = Get-Date
     node src\weread-challenge.js

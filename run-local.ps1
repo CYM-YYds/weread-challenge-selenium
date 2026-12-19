@@ -5,7 +5,8 @@
 [CmdletBinding()]
 param(
   [ValidateRange(1, 2147483647)]
-  [int]$DurationMinutes = 5
+  [int]$DurationMinutes = 5,
+  [string]$BookUrl = 'https://weread.qq.com/web/reader/24e32400813abbf82g011d29'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -40,7 +41,7 @@ try {
 
     $dataDirectory = Join-Path $PSScriptRoot 'data'
     $monitorConfigPath = Join-Path $dataDirectory 'monitor.json'
-    $runArguments = @('run', '--weread-data-dir', $dataDirectory, '--weread-duration', $DurationMinutes)
+    $runArguments = @('run', '--weread-data-dir', $dataDirectory, '--weread-duration', $DurationMinutes, '--weread-selection=-1', "--default-book-url=$BookUrl")
     if (Test-Path -LiteralPath $monitorConfigPath -PathType Leaf) {
       try {
         $monitorConfig = Get-Content -LiteralPath $monitorConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -50,7 +51,7 @@ try {
       if ($monitorConfig.enabled) { $runArguments += '--enable-email=false' }
     }
 
-    Write-Host "Starting WeRead for $DurationMinutes minute(s). Log: $dataDirectory\output.log"
+    Write-Host "Starting WeRead for $DurationMinutes minute(s). Book: $BookUrl. Log: $dataDirectory\output.log"
     & $node.Source $entryPoint @runArguments
     $exitCode = $LASTEXITCODE
     if ($exitCode -ne 0) {
